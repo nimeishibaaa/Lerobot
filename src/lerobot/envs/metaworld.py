@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 import gymnasium as gym
+import mojuco
 import metaworld
 import metaworld.policies as policies
 import numpy as np
@@ -139,24 +140,21 @@ class MetaworldEnv(gym.Env):
         self.action_space = spaces.Box(low=-1, high=1, shape=(ACTION_DIM,), dtype=np.float32)
 
     def _render_camera(self, camera_name: str) -> np.ndarray:
-        """Render from the given camera by temporarily switching the MuJoCo renderer camera.
+        """Render from the given camera using the single physics env.
 
-        MetaWorld uses gymnasium's MujocoRenderer which accepts a camera_name kwarg on each
-        render call. We switch, render, then restore so the env's default camera is unchanged.
-        All cameras read from the SAME physics state, so views are perfectly consistent.
+        We resolve the camera name to a MuJoCo camera id and pass it directly to the
+        offscreen viewer. All cameras read from the SAME physics state, so the views are
+        perfectly consistent (no second simulation, no drift).
         """
+        cam_id = mujoco.mj_name2id(self._env.model, mujoco.mjtObj.mjOBJ_CAMERA, camera_name)
+        if cam_id < 0:
+            raise ValueError(
+                f"Camera '{camera_name}' not found in the MuJoCo model. "
+                f"Check that the name matches a camera defined in the MetaWorld task XML."
+            )
         renderer = self._env.mujoco_renderer
-        prev_name = getattr(renderer, "camera_name", None)
-        try:
-            renderer.camera_name = camera_name
-            image = renderer.render("rgb_array", camera_name=camera_name)
-        except TypeError:
-            # Fallback: some versions don't accept camera_name in render(); use env-level switch
-            self._env.camera_name = camera_name
-            image = self._env.render()
-            self._env.camera_name = self.camera_name
-        finally:
-            renderer.camera_name = prev_name
+        viewer = renderer._get_viewer(render_mode="rgb_array")
+        image = viewer.render(render_mode="rgb_array", camera_id=cam_id)
         if camera_name in self.FLIP_CAMERAS:
             image = np.flip(image, (0, 1))
         return image

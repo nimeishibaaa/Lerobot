@@ -11,7 +11,7 @@
 # Unless required by applicable law or agreed to in writing, software
 # distributed under the License is distributed on an "AS IS" BASIS,
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
+# See the License for the specific language permissions and
 # limitations under the License.
 import json
 from collections import defaultdict
@@ -111,10 +111,6 @@ class MetaworldEnv(gym.Env):
         self.camera_name = self.camera_names[0]
 
         self._env = self._make_envs_task(self.task)
-        # Secondary envs for extra camera views (share the same task randomisation)
-        self._extra_envs: dict[str, Any] = {}
-        for cam in self.camera_names[1:]:
-            self._extra_envs[cam] = self._make_envs_task(self.task, camera_name=cam)
 
         self._max_episode_steps = self._env.max_path_length
         self.task_description = TASK_DESCRIPTIONS[self.task]
@@ -142,35 +138,41 @@ class MetaworldEnv(gym.Env):
 
         self.action_space = spaces.Box(low=-1, high=1, shape=(ACTION_DIM,), dtype=np.float32)
 
-    def _render_camera(self, env, camera_name: str) -> np.ndarray:
-        image = env.render()
+    def _render_camera(self, camera_name: str) -> np.ndarray:
+        """Render from the given camera by temporarily switching the MuJoCo renderer camera.
+
+        MetaWorld uses gymnasium's MujocoRenderer which accepts a camera_name kwarg on each
+        render call. We switch, render, then restore so the env's default camera is unchanged.
+        All cameras read from the SAME physics state, so views are perfectly consistent.
+        """
+        renderer = self._env.mujoco_renderer
+        prev_name = getattr(renderer, "camera_name", None)
+        try:
+            renderer.camera_name = camera_name
+            image = renderer.render("rgb_array", camera_name=camera_name)
+        except TypeError:
+            # Fallback: some versions don't accept camera_name in render(); use env-level switch
+            self._env.camera_name = camera_name
+            image = self._env.render()
+            self._env.camera_name = self.camera_name
+        finally:
+            renderer.camera_name = prev_name
         if camera_name in self.FLIP_CAMERAS:
             image = np.flip(image, (0, 1))
         return image
 
     def render(self) -> np.ndarray:
-        return self._render_camera(self._env, self.camera_name)
+        return self._render_camera(self.camera_name)
 
-    def _make_envs_task(self, env_name: str, camera_name: str | None = None):
-        if camera_name is None:
-            camera_name = self.camera_name
+    def _make_envs_task(self, env_name: str):
         mt1 = metaworld.MT1(env_name, seed=42)
-        env = mt1.train_classes[env_name](render_mode="rgb_array", camera_name=camera_name)
+        env = mt1.train_classes[env_name](render_mode="rgb_array", camera_name=self.camera_name)
         env.set_task(mt1.train_tasks[0])
-        if camera_name == "corner2":
+        if self.camera_name == "corner2":
             env.model.cam_pos[2] = [0.75, 0.075, 0.7]
         env.reset()
         env._freeze_rand_vec = False
         return env
-
-    def _sync_extra_envs(self, action: np.ndarray | None = None, reset_seed: int | None = None):
-        """Keep secondary camera envs in sync with the primary env."""
-        for cam, env in self._extra_envs.items():
-            if reset_seed is not None:
-                env._freeze_rand_vec = False
-                env.reset(seed=reset_seed)
-            elif action is not None:
-                env.step(action)
 
     def _format_raw_obs(self, raw_obs: np.ndarray) -> RobotObservation:
         agent_pos = raw_obs[:4]
@@ -180,14 +182,10 @@ class MetaworldEnv(gym.Env):
                 "'state' obs_type not implemented for MetaWorld. Use pixel modes instead."
             )
         elif self.obs_type in ("pixels", "pixels_agent_pos"):
-            # Render primary camera
+            # Render all cameras from the single physics env by switching camera_name
             images: dict[str, np.ndarray] = {
-                self.camera_name: self._render_camera(self._env, self.camera_name)
+                cam: self._render_camera(cam) for cam in self.camera_names
             }
-            # Render extra cameras
-            for cam, env in self._extra_envs.items():
-                images[cam] = self._render_camera(env, cam)
-
             obs: dict[str, Any] = {cam: img.copy() for cam, img in images.items()}
             if self.obs_type == "pixels_agent_pos":
                 obs["agent_pos"] = agent_pos
@@ -213,7 +211,6 @@ class MetaworldEnv(gym.Env):
         super().reset(seed=seed)
 
         raw_obs, info = self._env.reset(seed=seed)
-        self._sync_extra_envs(reset_seed=seed)
 
         observation = self._format_raw_obs(raw_obs)
 
@@ -240,7 +237,6 @@ class MetaworldEnv(gym.Env):
                 f"but got shape {action.shape} with ndim={action.ndim}"
             )
         raw_obs, reward, done, truncated, info = self._env.step(action)
-        self._sync_extra_envs(action=action)
 
         # Determine whether the task was successful
         is_success = bool(info.get("success", 0))
@@ -267,8 +263,6 @@ class MetaworldEnv(gym.Env):
 
     def close(self):
         self._env.close()
-        for env in self._extra_envs.values():
-            env.close()
 
 
 # ---- Main API ----------------------------------------------------------------

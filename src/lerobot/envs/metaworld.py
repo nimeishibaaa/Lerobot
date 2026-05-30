@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 import gymnasium as gym
-import mojuco
+import mujoco
 import metaworld
 import metaworld.policies as policies
 import numpy as np
@@ -123,17 +123,22 @@ class MetaworldEnv(gym.Env):
             shape=(self.observation_height, self.observation_width, 3),
             dtype=np.uint8,
         )
+        # Nest all camera images under a "pixels" Dict, matching LeRobot's
+        # preprocess_observation convention: pixels[<cam>] -> observation.images.<cam>
+        pixels_space = spaces.Dict({cam: img_box for cam in self.camera_names})
         if self.obs_type == "state":
             raise NotImplementedError()
         elif self.obs_type == "pixels":
-            obs_dict = {cam: img_box for cam in self.camera_names}
-            self.observation_space = spaces.Dict(obs_dict)
+            self.observation_space = spaces.Dict({"pixels": pixels_space})
         elif self.obs_type == "pixels_agent_pos":
-            obs_dict = {cam: img_box for cam in self.camera_names}
-            obs_dict["agent_pos"] = spaces.Box(
-                low=-1000.0, high=1000.0, shape=(OBS_DIM,), dtype=np.float64
+            self.observation_space = spaces.Dict(
+                {
+                    "pixels": pixels_space,
+                    "agent_pos": spaces.Box(
+                        low=-1000.0, high=1000.0, shape=(OBS_DIM,), dtype=np.float64
+                    ),
+                }
             )
-            self.observation_space = spaces.Dict(obs_dict)
         else:
             raise ValueError(f"Unsupported obs_type: {self.obs_type}")
 
@@ -180,11 +185,10 @@ class MetaworldEnv(gym.Env):
                 "'state' obs_type not implemented for MetaWorld. Use pixel modes instead."
             )
         elif self.obs_type in ("pixels", "pixels_agent_pos"):
-            # Render all cameras from the single physics env by switching camera_name
-            images: dict[str, np.ndarray] = {
-                cam: self._render_camera(cam) for cam in self.camera_names
-            }
-            obs: dict[str, Any] = {cam: img.copy() for cam, img in images.items()}
+            # Render all cameras from the single physics env by switching camera_name.
+            # Nest under "pixels" so LeRobot maps each to observation.images.<cam>.
+            pixels = {cam: self._render_camera(cam).copy() for cam in self.camera_names}
+            obs: dict[str, Any] = {"pixels": pixels}
             if self.obs_type == "pixels_agent_pos":
                 obs["agent_pos"] = agent_pos
         else:

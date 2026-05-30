@@ -76,16 +76,21 @@ OBS_DIM = 4
 class MetaworldEnv(gym.Env):
     metadata = {"render_modes": ["rgb_array"], "render_fps": 80}
 
+    # cameras that need horizontal+vertical flip correction
+    FLIP_CAMERAS = {"corner2"}
+
     def __init__(
         self,
         task,
-        camera_name="corner2",
+        camera_names="corner2",
         obs_type="pixels",
         render_mode="rgb_array",
         observation_width=480,
         observation_height=480,
         visualization_width=640,
         visualization_height=480,
+        # Legacy alias kept for backwards compatibility
+        camera_name: str | None = None,
     ):
         super().__init__()
         self.task = task.replace("metaworld-", "")
@@ -95,101 +100,97 @@ class MetaworldEnv(gym.Env):
         self.observation_height = observation_height
         self.visualization_width = visualization_width
         self.visualization_height = visualization_height
-        self.camera_name = camera_name
+
+        # Support both old camera_name (str) and new camera_names (str or list)
+        if camera_name is not None:
+            camera_names = camera_name
+        if isinstance(camera_names, str):
+            camera_names = [c.strip() for c in camera_names.split(",")]
+        self.camera_names: list[str] = camera_names
+        # Primary camera used for the MuJoCo renderer (first in the list)
+        self.camera_name = self.camera_names[0]
 
         self._env = self._make_envs_task(self.task)
+        # Secondary envs for extra camera views (share the same task randomisation)
+        self._extra_envs: dict[str, Any] = {}
+        for cam in self.camera_names[1:]:
+            self._extra_envs[cam] = self._make_envs_task(self.task, camera_name=cam)
+
         self._max_episode_steps = self._env.max_path_length
         self.task_description = TASK_DESCRIPTIONS[self.task]
-
         self.expert_policy = TASK_POLICY_MAPPING[self.task]()
 
+        img_box = spaces.Box(
+            low=0,
+            high=255,
+            shape=(self.observation_height, self.observation_width, 3),
+            dtype=np.uint8,
+        )
         if self.obs_type == "state":
             raise NotImplementedError()
         elif self.obs_type == "pixels":
-            self.observation_space = spaces.Dict(
-                {
-                    "pixels": spaces.Box(
-                        low=0,
-                        high=255,
-                        shape=(self.observation_height, self.observation_width, 3),
-                        dtype=np.uint8,
-                    )
-                }
-            )
+            obs_dict = {cam: img_box for cam in self.camera_names}
+            self.observation_space = spaces.Dict(obs_dict)
         elif self.obs_type == "pixels_agent_pos":
-            self.observation_space = spaces.Dict(
-                {
-                    "pixels": spaces.Box(
-                        low=0,
-                        high=255,
-                        shape=(self.observation_height, self.observation_width, 3),
-                        dtype=np.uint8,
-                    ),
-                    "agent_pos": spaces.Box(
-                        low=-1000.0,
-                        high=1000.0,
-                        shape=(OBS_DIM,),
-                        dtype=np.float64,
-                    ),
-                }
+            obs_dict = {cam: img_box for cam in self.camera_names}
+            obs_dict["agent_pos"] = spaces.Box(
+                low=-1000.0, high=1000.0, shape=(OBS_DIM,), dtype=np.float64
             )
+            self.observation_space = spaces.Dict(obs_dict)
+        else:
+            raise ValueError(f"Unsupported obs_type: {self.obs_type}")
 
         self.action_space = spaces.Box(low=-1, high=1, shape=(ACTION_DIM,), dtype=np.float32)
 
-    def render(self) -> np.ndarray:
-        """
-        Render the current environment frame.
-
-        Returns:
-            np.ndarray: The rendered RGB image from the environment.
-        """
-        image = self._env.render()
-        if self.camera_name == "corner2":
-            # Images from this camera are flipped — correct them
+    def _render_camera(self, env, camera_name: str) -> np.ndarray:
+        image = env.render()
+        if camera_name in self.FLIP_CAMERAS:
             image = np.flip(image, (0, 1))
         return image
 
-    def _make_envs_task(self, env_name: str):
+    def render(self) -> np.ndarray:
+        return self._render_camera(self._env, self.camera_name)
+
+    def _make_envs_task(self, env_name: str, camera_name: str | None = None):
+        if camera_name is None:
+            camera_name = self.camera_name
         mt1 = metaworld.MT1(env_name, seed=42)
-        env = mt1.train_classes[env_name](render_mode="rgb_array", camera_name=self.camera_name)
+        env = mt1.train_classes[env_name](render_mode="rgb_array", camera_name=camera_name)
         env.set_task(mt1.train_tasks[0])
-        if self.camera_name == "corner2":
-            env.model.cam_pos[2] = [
-                0.75,
-                0.075,
-                0.7,
-            ]  # corner2 position, similar to https://arxiv.org/pdf/2206.14244
+        if camera_name == "corner2":
+            env.model.cam_pos[2] = [0.75, 0.075, 0.7]
         env.reset()
-        env._freeze_rand_vec = False  # otherwise no randomization
+        env._freeze_rand_vec = False
         return env
 
+    def _sync_extra_envs(self, action: np.ndarray | None = None, reset_seed: int | None = None):
+        """Keep secondary camera envs in sync with the primary env."""
+        for cam, env in self._extra_envs.items():
+            if reset_seed is not None:
+                env._freeze_rand_vec = False
+                env.reset(seed=reset_seed)
+            elif action is not None:
+                env.step(action)
+
     def _format_raw_obs(self, raw_obs: np.ndarray) -> RobotObservation:
-        image = None
-        if self._env is not None:
-            image = self._env.render()
-            if self.camera_name == "corner2":
-                # NOTE: The "corner2" camera in MetaWorld environments outputs images with both axes inverted.
-                image = np.flip(image, (0, 1))
         agent_pos = raw_obs[:4]
+
         if self.obs_type == "state":
             raise NotImplementedError(
                 "'state' obs_type not implemented for MetaWorld. Use pixel modes instead."
             )
-
         elif self.obs_type in ("pixels", "pixels_agent_pos"):
-            assert image is not None, (
-                "Expected `image` to be rendered before constructing pixel-based observations. "
-                "This likely means `env.render()` returned None or the environment was not provided."
-            )
+            # Render primary camera
+            images: dict[str, np.ndarray] = {
+                self.camera_name: self._render_camera(self._env, self.camera_name)
+            }
+            # Render extra cameras
+            for cam, env in self._extra_envs.items():
+                images[cam] = self._render_camera(env, cam)
 
-            if self.obs_type == "pixels":
-                obs = {"pixels": image.copy()}
-
-            else:  # pixels_agent_pos
-                obs = {
-                    "pixels": image.copy(),
-                    "agent_pos": agent_pos,
-                }
+            obs: dict[str, Any] = {cam: img.copy() for cam, img in images.items()}
+            if self.obs_type == "pixels_agent_pos":
+                obs["agent_pos"] = agent_pos
         else:
             raise ValueError(f"Unknown obs_type: {self.obs_type}")
         return obs
@@ -212,6 +213,7 @@ class MetaworldEnv(gym.Env):
         super().reset(seed=seed)
 
         raw_obs, info = self._env.reset(seed=seed)
+        self._sync_extra_envs(reset_seed=seed)
 
         observation = self._format_raw_obs(raw_obs)
 
@@ -238,6 +240,7 @@ class MetaworldEnv(gym.Env):
                 f"but got shape {action.shape} with ndim={action.ndim}"
             )
         raw_obs, reward, done, truncated, info = self._env.step(action)
+        self._sync_extra_envs(action=action)
 
         # Determine whether the task was successful
         is_success = bool(info.get("success", 0))
@@ -264,6 +267,8 @@ class MetaworldEnv(gym.Env):
 
     def close(self):
         self._env.close()
+        for env in self._extra_envs.values():
+            env.close()
 
 
 # ---- Main API ----------------------------------------------------------------

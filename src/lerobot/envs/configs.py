@@ -349,33 +349,46 @@ class LiberoEnv(EnvConfig):
 @EnvConfig.register_subclass("metaworld")
 @dataclass
 class MetaworldEnv(EnvConfig):
-    task: str = "metaworld-push-v2"  # add all tasks
+    task: str = "metaworld-push-v2"
     fps: int = 80
     episode_length: int = 400
     obs_type: str = "pixels_agent_pos"
     render_mode: str = "rgb_array"
     multitask_eval: bool = True
+    # Comma-separated camera names, e.g. "corner2" or "corner2,gripperPOV".
+    # Each camera produces an observation key "pixels/<camera_name>" that maps to
+    # "observation.images.<camera_name>" in the policy's feature space.
+    camera_names: str = "corner2"
+    # Image resolution (height x width) applied to all cameras.
+    observation_height: int = 480
+    observation_width: int = 480
     features: dict[str, PolicyFeature] = field(
         default_factory=lambda: {
             "action": PolicyFeature(type=FeatureType.ACTION, shape=(4,)),
         }
     )
-    features_map: dict[str, str] = field(
-        default_factory=lambda: {
-            "action": ACTION,
-            "agent_pos": OBS_STATE,
-            "top": f"{OBS_IMAGE}",
-            "pixels/top": f"{OBS_IMAGE}",
-        }
-    )
+    features_map: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self):
+        cameras = [c.strip() for c in self.camera_names.split(",") if c.strip()]
+        h, w = self.observation_height, self.observation_width
+
+        # Base feature mappings always present
+        self.features_map["action"] = ACTION
+
         if self.obs_type == "pixels":
-            self.features["top"] = PolicyFeature(type=FeatureType.VISUAL, shape=(480, 480, 3))
+            for cam in cameras:
+                key = f"pixels/{cam}" if len(cameras) > 1 else "pixels/top"
+                self.features[key] = PolicyFeature(type=FeatureType.VISUAL, shape=(h, w, 3))
+                self.features_map[key] = f"{OBS_IMAGES}.{cam}"
 
         elif self.obs_type == "pixels_agent_pos":
             self.features["agent_pos"] = PolicyFeature(type=FeatureType.STATE, shape=(4,))
-            self.features["pixels/top"] = PolicyFeature(type=FeatureType.VISUAL, shape=(480, 480, 3))
+            self.features_map["agent_pos"] = OBS_STATE
+            for cam in cameras:
+                key = f"pixels/{cam}"
+                self.features[key] = PolicyFeature(type=FeatureType.VISUAL, shape=(h, w, 3))
+                self.features_map[key] = f"{OBS_IMAGES}.{cam}"
 
         else:
             raise ValueError(f"Unsupported obs_type: {self.obs_type}")
@@ -385,6 +398,9 @@ class MetaworldEnv(EnvConfig):
         return {
             "obs_type": self.obs_type,
             "render_mode": self.render_mode,
+            "camera_names": self.camera_names,
+            "observation_height": self.observation_height,
+            "observation_width": self.observation_width,
         }
 
 
